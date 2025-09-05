@@ -1,13 +1,13 @@
 /*
 TODO: 
  - Check if this will send along messages if it doesn't recognize the sender. It should.
- - Make sure the number of available nodes corresponds to the number of available buttons.
 */
 
 
 
 // Project: Mesh Beeper for Seeed XIAO ESP32-C6
-// Unified sketch: any node can send (via up to 4 buttons), repeat, and beep.
+// 4-node system: 1 master node + 3 regular nodes
+// Each node can send to any other node via 4 buttons, repeat messages, and beep.
 // Transport: ESP-NOW flood with TTL and small randomized backoff.
 // Simplicity first: no acks, no encryption.
 
@@ -34,51 +34,41 @@ static const uint16_t REBROADCAST_BACKOFF_MIN_MS = 10;
 static const uint16_t REBROADCAST_BACKOFF_MAX_MS = 50;
 
 // Buzzer
-static const int PIN_BUZZER = D5;                // PWM capable pin
+static const int PIN_BUZZER = D5;                // Digital pin for buzzer with built-in driver
 static const bool BUZZER_INVERT = false;         // Set true if hardware inverts logic
-static const uint8_t LEDC_RES_BITS = 10;         // 10-bit resolution
-static const uint16_t LEDC_DUTY_ACTIVE = 512;    // ~50% duty for passive buzzer
-static const uint16_t LEDC_DUTY_IDLE = 0;        // Off
 
 // Default beep when sending via any button
-static const uint16_t DEFAULT_BEEP_FREQ_HZ = 2000;
-static const uint16_t DEFAULT_BEEP_DURATION_MS = 500;
+static const uint16_t DEFAULT_BEEP_DURATION_MS = 3000;
 static const uint8_t DEFAULT_BEEP_PATTERN = 0;   // 0 = continuous, 1 = triple burst
 
 // Local feedback beep for button press
-static const uint16_t FEEDBACK_BEEP_FREQ_HZ = 2000;
 static const uint16_t FEEDBACK_BEEP_DURATION_MS = 80;
 
 // LED indicator (onboard LED on XIAO ESP32-C6)
 static const int PIN_LED = LED_BUILTIN;
 
 // Buttons (active-low with internal pull-ups)
-static const int PIN_BTN_PARENT = D1;            // Sends to parent node
-static const int PIN_BTN_CHILD1 = D2;            // Sends to child 1
-static const int PIN_BTN_CHILD2 = D3;            // Sends to child 2
-static const int PIN_BTN_CHILD3 = D4;            // Sends to child 3
+static const int PIN_BTN_0 = D1;                 // Sends to master node
+static const int PIN_BTN_1 = D2;                 // Sends to node 1
+static const int PIN_BTN_2 = D3;                 // Sends to node 2
+static const int PIN_BTN_3 = D4;                 // Sends to node 3
 static const uint16_t DEBOUNCE_MS = 30;
 
-// Node IDs (fill MACs below). Keep 1..8 for clarity; 0 means NONE.
+// Node IDs: Master node + 3 regular nodes. 0 means NONE.
 enum NodeId : uint8_t {
   NODE_NONE = 0,
-  NODE_1 = 1,
-  NODE_2 = 2,
-  NODE_3 = 3,
-  NODE_4 = 4,
-  NODE_5 = 5,
-  NODE_6 = 6,
-  NODE_7 = 7,
-  NODE_8 = 8
+  NODE_MASTER = 1,  // Master node (first in array)
+  NODE_1 = 2,       // Regular node 1
+  NODE_2 = 3,       // Regular node 2
+  NODE_3 = 4        // Regular node 3
 };
 
 // Button mappings to target Node IDs
-// For a "parent" device, wire all 4 buttons.
-// For a "child" device, wire only PIN_BTN_PARENT to send to the parent's Node ID.
-static const NodeId TARGET_FOR_BTN_PARENT = NODE_1; // parent Node ID (example placeholder)
-static const NodeId TARGET_FOR_BTN_CHILD1 = NODE_2; // child Node ID #1 (example placeholder)
-static const NodeId TARGET_FOR_BTN_CHILD2 = NODE_3; // child Node ID #2 (example placeholder)
-static const NodeId TARGET_FOR_BTN_CHILD3 = NODE_4; // child Node ID #3 (example placeholder)
+// Each button directly targets a specific node
+static const NodeId TARGET_FOR_BTN_0 = NODE_MASTER; // Button 0 targets master node
+static const NodeId TARGET_FOR_BTN_1 = NODE_1;      // Button 1 targets node 1
+static const NodeId TARGET_FOR_BTN_2 = NODE_2;      // Button 2 targets node 2
+static const NodeId TARGET_FOR_BTN_3 = NODE_3;      // Button 3 targets node 3
 
 // MAC mapping: fill in actual MAC addresses for each Node ID.
 // Obtain each device MAC from Serial logs at boot or via WiFi.macAddress().
@@ -88,15 +78,11 @@ struct NodeMacEntry {
 };
 
 static NodeMacEntry NODE_MAC_TABLE[] = {
-  // FILL THESE WITH REAL MACS (hex). Example: { NODE_1, {0x7C,0xDF,0xA1,0x12,0x34,0x56} }
-  { NODE_1, {0x98,0xA3,0x16,0x61,0x1E,0x7C} },
-  { NODE_2, {0x98,0xA3,0x16,0x61,0x0B,0x08} }, // 98:A3:16:FF:FE:61
-  { NODE_3, {0x00,0x00,0x00,0x00,0x00,0x03} },
-  { NODE_4, {0x00,0x00,0x00,0x00,0x00,0x04} },
-  { NODE_5, {0x00,0x00,0x00,0x00,0x00,0x05} },
-  { NODE_6, {0x00,0x00,0x00,0x00,0x00,0x06} },
-  { NODE_7, {0x00,0x00,0x00,0x00,0x00,0x07} },
-  { NODE_8, {0x00,0x00,0x00,0x00,0x00,0x08} },
+  // FILL THESE WITH REAL MACS (hex). Master node is first entry.
+  { NODE_MASTER, {0x98,0xA3,0x16,0x61,0x1E,0x7C} }, // Master node
+  { NODE_1,      {0x98,0xA3,0x16,0x61,0x0B,0x08} }, // Regular node 1
+  { NODE_2,      {0x00,0x00,0x00,0x00,0x00,0x02} }, // Regular node 2
+  { NODE_3,      {0x00,0x00,0x00,0x00,0x00,0x03} }, // Regular node 3
 };
 
 static const size_t NODE_MAC_TABLE_COUNT = sizeof(NODE_MAC_TABLE) / sizeof(NODE_MAC_TABLE[0]);
@@ -115,10 +101,9 @@ static const uint8_t ESPNOW_BROADCAST_ADDR[6] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
 // Beep message (packed)
 typedef struct __attribute__((packed)) {
   uint8_t version;        // 1
-  uint8_t senderId;       // 1..8
-  uint8_t targetId;       // 0 (none) or 1..8
+  uint8_t senderId;       // NODE_MASTER..NODE_3
+  uint8_t targetId;       // 0 (none) or NODE_MASTER..NODE_3
   uint8_t ttl;            // remaining hops
-  uint16_t freqHz;        // 100..5000 typical
   uint16_t durationMs;    // e.g., 50..2000
   uint8_t patternId;      // 0=continuous,1=triple burst
   uint32_t msgCounter;    // per-sender sequence
@@ -147,10 +132,10 @@ struct ButtonDef {
 };
 
 static ButtonDef g_buttons[] = {
-  { PIN_BTN_PARENT, TARGET_FOR_BTN_PARENT, true, false, false, 0 },
-  { PIN_BTN_CHILD1, TARGET_FOR_BTN_CHILD1, true, false, false, 0 },
-  { PIN_BTN_CHILD2, TARGET_FOR_BTN_CHILD2, true, false, false, 0 },
-  { PIN_BTN_CHILD3, TARGET_FOR_BTN_CHILD3, true, false, false, 0 },
+  { PIN_BTN_0, TARGET_FOR_BTN_0, true, false, false, 0 },
+  { PIN_BTN_1, TARGET_FOR_BTN_1, true, false, false, 0 },
+  { PIN_BTN_2, TARGET_FOR_BTN_2, true, false, false, 0 },
+  { PIN_BTN_3, TARGET_FOR_BTN_3, true, false, false, 0 },
 };
 
 static const size_t BUTTON_COUNT = sizeof(g_buttons) / sizeof(g_buttons[0]);
@@ -190,32 +175,25 @@ static void printMac(const uint8_t mac[6]) {
 
 // Buzzer control
 static void buzzerInit() {
-  // Arduino-ESP32 v3 LEDC API uses pin-based attach
-  ledcAttach(PIN_BUZZER, DEFAULT_BEEP_FREQ_HZ, LEDC_RES_BITS);
-}
-
-static void buzzerSetFrequency(uint16_t freqHz) {
-  ledcWriteTone(PIN_BUZZER, freqHz);
+  pinMode(PIN_BUZZER, OUTPUT);
+  buzzerOff(); // Start with buzzer off
 }
 
 static void buzzerOn() {
-  const uint16_t duty = BUZZER_INVERT ? LEDC_DUTY_IDLE : LEDC_DUTY_ACTIVE;
-  ledcWrite(PIN_BUZZER, duty);
+  digitalWrite(PIN_BUZZER, BUZZER_INVERT ? LOW : HIGH);
 }
 
 static void buzzerOff() {
-  const uint16_t duty = BUZZER_INVERT ? LEDC_DUTY_ACTIVE : LEDC_DUTY_IDLE;
-  ledcWrite(PIN_BUZZER, duty);
+  digitalWrite(PIN_BUZZER, BUZZER_INVERT ? HIGH : LOW);
 }
 
-static void playBeep(uint16_t freqHz, uint16_t durationMs, uint8_t patternId) {
-  if (freqHz == 0 || durationMs == 0) return;
+static void playBeep(uint16_t durationMs, uint8_t patternId) {
+  if (durationMs == 0) return;
   
 #if DEBUG_LOG
   digitalWrite(PIN_LED, LOW); // Turn on LED during beep (active-low)
 #endif
   
-  buzzerSetFrequency(freqHz);
   if (patternId == 1) {
     // Triple burst: split duration into 3 equal on segments with equal off gaps
     uint16_t onMs = durationMs / 6;   // three on and three off -> on is 1/6 total
@@ -238,7 +216,7 @@ static void playBeep(uint16_t freqHz, uint16_t durationMs, uint8_t patternId) {
 }
 
 static void feedbackBeep() {
-  playBeep(FEEDBACK_BEEP_FREQ_HZ, FEEDBACK_BEEP_DURATION_MS, 0);
+  playBeep(FEEDBACK_BEEP_DURATION_MS, 0);
 }
 
 // Duplicate suppression
@@ -273,13 +251,12 @@ static void onButtonPressed(NodeId targetId) {
   msg.senderId = (uint8_t)SELF_ID;
   msg.targetId = (uint8_t)targetId;
   msg.ttl = DEFAULT_TTL;
-  msg.freqHz = DEFAULT_BEEP_FREQ_HZ;
   msg.durationMs = DEFAULT_BEEP_DURATION_MS;
   msg.patternId = DEFAULT_BEEP_PATTERN;
   msg.msgCounter = g_msgCounter++;
 
-  logf("Send: s=%u t=%u ttl=%u f=%u d=%u p=%u c=%lu",
-       msg.senderId, msg.targetId, msg.ttl, msg.freqHz, msg.durationMs, msg.patternId, (unsigned long)msg.msgCounter);
+  logf("Send: s=%u t=%u ttl=%u d=%u p=%u c=%lu",
+       msg.senderId, msg.targetId, msg.ttl, msg.durationMs, msg.patternId, (unsigned long)msg.msgCounter);
 
   sendBeepMessage(msg);
   feedbackBeep();
@@ -311,13 +288,13 @@ static void onDataRecv(const esp_now_recv_info *info, const uint8_t *data, int d
   }
   rememberSeen(msg.senderId, msg.msgCounter);
 
-  logf("Recv: s=%u t=%u ttl=%u f=%u d=%u p=%u c=%lu",
-       msg.senderId, msg.targetId, msg.ttl, msg.freqHz, msg.durationMs, msg.patternId, (unsigned long)msg.msgCounter);
+  logf("Recv: s=%u t=%u ttl=%u d=%u p=%u c=%lu",
+       msg.senderId, msg.targetId, msg.ttl, msg.durationMs, msg.patternId, (unsigned long)msg.msgCounter);
 
   // Act if targeted at this node
   if (msg.targetId == (uint8_t)SELF_ID) {
-    logf("BEEP RECEIVED: Playing %uHz for %ums, pattern=%u", msg.freqHz, msg.durationMs, msg.patternId);
-    playBeep(msg.freqHz, msg.durationMs, msg.patternId);
+    logf("BEEP RECEIVED: Playing for %ums, pattern=%u", msg.durationMs, msg.patternId);
+    playBeep(msg.durationMs, msg.patternId);
     logf("BEEP COMPLETED");
     return; // Don't forward - message has reached its destination
   }
